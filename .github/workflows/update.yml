@@ -124,6 +124,7 @@ jobs:
           BACKUP_GIST_ID: ${{ secrets.BACKUP_GIST_ID }}
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
           LOCAL_GIST_ID: ${{ secrets.LOCAL_GIST_ID }}
+          GITHUB_TOKEN: ${{ github.token }}   # 讀 Gist 用（不帶權杖每小時只有 60 次，共用 IP 很容易 403）
         run: |
           ARGS="--out=out/data --state=state"
           [ -n "${{ steps.mode.outputs.full }}" ] && ARGS="$ARGS --full=${{ steps.mode.outputs.full }} --archive-daily=state/archive"
@@ -150,6 +151,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           BACKUP_GIST_ID: ${{ secrets.BACKUP_GIST_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
         run: |
