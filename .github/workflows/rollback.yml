@@ -19,21 +19,31 @@ jobs:
   rollback:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: ${{ github.repository }}-src   # 程式碼在私人 repo
-          token: ${{ secrets.SRC_TOKEN }}
+          token: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
           fetch-depth: 300
+          persist-credentials: false
       - name: 撤銷那一週的稽核修正
+        env:
+          ROLLBACK_DATE: ${{ inputs.date }}
+          SRC_WRITE_TOKEN: ${{ secrets.SRC_WRITE_TOKEN || secrets.SRC_TOKEN }}
+          SRC_REPO: ${{ github.repository }}-src
         run: |
           set -e
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          DATE="${{ inputs.date }}"
+          DATE="$ROLLBACK_DATE"
+          if [ -n "$DATE" ] && ! printf '%s' "$DATE" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+            echo "日期格式應為 YYYY-MM-DD"
+            exit 1
+          fi
           if [ -z "$DATE" ]; then
             DATE=$(git log --format=%s --grep='^audit: [0-9]\{4\}-' -n 1 | sed -E 's/^audit: ([0-9-]{10}).*/\1/')
           fi
           [ -n "$DATE" ] || { echo "找不到任何稽核修正"; exit 1; }
+          printf '%s' "$DATE" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' || { echo "日期格式應為 YYYY-MM-DD"; exit 1; }
           COMMITS=$(git log --format=%H --grep="^audit: $DATE")
           [ -n "$COMMITS" ] || { echo "找不到 $DATE 的稽核修正（commit 標題要是「audit: $DATE …」）"; exit 1; }
           echo "要撤銷 $(echo "$COMMITS" | wc -l) 個修正（公開紀錄不列內容）"
@@ -41,5 +51,7 @@ jobs:
             git revert --no-commit "$c" || { echo "撤銷時和之後的修改衝突，沒有變更任何東西。請把這段訊息給 Claude 處理。"; git revert --abort; exit 1; }
           done
           git commit -q -m "rollback: 退回 $DATE 稽核修正" -m "$(git log --format='- %s' --grep="^audit: $DATE")"
-          git pull --rebase -q origin main && git push origin HEAD:main
+          # 權杖只出現在這次 pull／push，不寫進 .git/config
+          AUTH="https://x-access-token:${SRC_WRITE_TOKEN}@github.com/${SRC_REPO}.git"
+          git pull --rebase -q "$AUTH" main && git push -q "$AUTH" HEAD:main
           echo "已退回 $DATE 的稽核修正"
