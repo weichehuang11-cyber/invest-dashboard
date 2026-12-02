@@ -1,0 +1,134 @@
+name: 診斷
+
+# 手動執行。check=feeds：測試 NAS 即時行情與台股補充資料來源。
+# check=notify：送出測試推播（標題標明【測試】）。
+on:
+  workflow_dispatch:
+    inputs:
+      check:
+        description: 'feeds＝資料來源；notify＝推播測試'
+        required: true
+        type: choice
+        options:
+          - feeds
+          - notify
+        default: feeds
+      minutes:
+        description: '推播測試幾分鐘（notify，1–30）'
+        required: false
+        default: '3'
+      gap:
+        description: '推播每幾秒一則（notify，5–120）'
+        required: false
+        default: '20'
+      topic:
+        description: 'ntfy 主題（留空＝用 Secrets 的 NTFY_TOPIC）'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository }}-src   # 程式碼在私人 repo
+          token: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 檢查輸入
+        id: in
+        env:
+          CHECK: ${{ inputs.check }}
+          MINUTES: ${{ inputs.minutes }}
+          GAP: ${{ inputs.gap }}
+          TOPIC: ${{ inputs.topic }}
+        run: |
+          case "$CHECK" in
+            feeds|notify) ;;
+            *) echo "check 只能是 feeds 或 notify"; exit 1 ;;
+          esac
+          echo "check=$CHECK" >> "$GITHUB_OUTPUT"
+          if [ "$CHECK" != notify ]; then exit 0; fi
+          printf '%s' "$MINUTES" | grep -Eq '^[0-9]+$' || { echo "minutes 必須是數字"; exit 1; }
+          printf '%s' "$GAP" | grep -Eq '^[0-9]+$' || { echo "gap 必須是數字"; exit 1; }
+          MINUTES=$((10#$MINUTES)); GAP=$((10#$GAP))
+          [ "$MINUTES" -ge 1 ] && [ "$MINUTES" -le 30 ] || { echo "minutes 須介於 1–30"; exit 1; }
+          [ "$GAP" -ge 5 ] && [ "$GAP" -le 120 ] || { echo "gap 須介於 5–120"; exit 1; }
+          if [ -n "$TOPIC" ]; then
+            printf '%s' "$TOPIC" | grep -Eq '^[A-Za-z0-9_-]{1,64}$' || { echo "topic 只允許英數、底線、連字號（最多 64 字）"; exit 1; }
+          fi
+          echo "minutes=$MINUTES" >> "$GITHUB_OUTPUT"
+          echo "gap=$GAP" >> "$GITHUB_OUTPUT"
+      - name: 安裝套件
+        if: steps.in.outputs.check == 'feeds'
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+      - name: 推論補強
+        if: steps.in.outputs.check == 'feeds'
+        run: |
+          { node pipeline/test/analog-live.js; } >> test.log 2>&1 || echo 失敗
+      - name: 即時行情
+        if: steps.in.outputs.check == 'feeds'
+        run: |
+          { node nas/livefeed.js; } >> test.log 2>&1 || echo 失敗
+      - name: Yahoo 一分 K 尾端
+        if: steps.in.outputs.check == 'feeds'
+        run: |
+          { node pipeline/test/yahoo-tail.js; } >> test.log 2>&1 || echo 失敗
+      - name: 即時新聞
+        if: steps.in.outputs.check == 'feeds'
+        run: |
+          { node nas/newsfeed.js; } >> test.log 2>&1 || echo 失敗
+      - name: 台股補充資料
+        if: steps.in.outputs.check == 'feeds'
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: |
+          { node pipeline/lib/twdata.js; } >> test.log 2>&1 || echo 失敗
+      - name: 融資維持率
+        if: steps.in.outputs.check == 'feeds'
+        run: |
+          { node pipeline/test/margin-live.js; } >> test.log 2>&1 || echo 失敗
+      - name: FinMind 個股融資
+        if: steps.in.outputs.check == 'feeds'
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN }}
+        run: |
+          { node pipeline/test/finmind-margin-live.js; } >> test.log 2>&1 || echo 失敗
+      - name: 取得目前報價（網站資料已加密，下載後在這裡解開）
+        if: steps.in.outputs.check == 'notify'
+        env:
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+          SITE_PASSPHRASE: ${{ secrets.SITE_PASSPHRASE }}
+        run: node pipeline/fetch-site.js . snapshot || echo '{}' > snapshot.json
+      - name: 送出測試推播
+        if: steps.in.outputs.check == 'notify'
+        env:
+          NTFY_TOPIC_INPUT: ${{ inputs.topic }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+          PRIVATE_LOG: '1'
+          MINUTES: ${{ steps.in.outputs.minutes }}
+          GAP: ${{ steps.in.outputs.gap }}
+        run: |
+          if [ -n "$NTFY_TOPIC_INPUT" ]; then NTFY_TOPIC="$NTFY_TOPIC_INPUT"; fi
+          export NTFY_TOPIC
+          node pipeline/notify-test.js --snap=snapshot.json --minutes="$MINUTES" --gap="$GAP"
+      - name: 詳細紀錄存到私人 repo
+        if: always() && steps.in.outputs.check == 'feeds'
+        env:
+          SRC_WRITE_TOKEN: ${{ secrets.SRC_WRITE_TOKEN || secrets.SRC_TOKEN }}
+          SRC_REPO: ${{ github.repository }}-src
+        run: bash deploy/push-log.sh diagnostics test.log

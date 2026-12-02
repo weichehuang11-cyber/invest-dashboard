@@ -23,22 +23,27 @@ jobs:
         if: github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           FROM=$(TZ=Asia/Taipei date -d 'today 00:00' -u +%FT%TZ)
-          N=$(gh api "repos/${{ github.repository }}/actions/workflows/weekly.yml/runs?per_page=10&created=>=$FROM" --jq "[.workflow_runs[] | select(.id != ${{ github.run_id }}) | select(.conclusion == \"success\")] | length")
+          N=$(gh api "repos/$REPO/actions/workflows/weekly.yml/runs?per_page=10&created=>=$FROM" --jq "[.workflow_runs[] | select(.id != $RUN_ID) | select(.conclusion == \"success\")] | length")
           [ "$N" -gt 0 ] && { echo "本週已送過"; echo "skip=1" >> "$GITHUB_OUTPUT"; }
           true
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: ${{ github.repository }}-src   # 程式碼在私人 repo
-          token: ${{ secrets.SRC_TOKEN }}
+          token: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
+          persist-credentials: false
         if: steps.dup.outputs.skip != '1'
       - uses: actions/setup-node@v4
         if: steps.dup.outputs.skip != '1'
         with:
-          node-version: 20
+          node-version: '22'
       - name: 安裝套件
         if: steps.dup.outputs.skip != '1'
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - name: 取得最新資料（網站資料已加密，下載後在這裡解開）
         if: steps.dup.outputs.skip != '1'

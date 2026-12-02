@@ -1,22 +1,55 @@
 name: 每月成績報告
 
+# 每月 1 日。排程器會在台北 08:30–10:00 觸發；下面兩條是離峰備援
+# （避開 UTC 00:xx 尖峰，GitHub 那個時段最常延遲或略過）。
+# 同一個月份已經成功送過就略過。手動執行不受此限。
 on:
   schedule:
-    - cron: '33 0 1 * *'      # 每月 1 日 08:33（台北）
+    - cron: '47 4 1 * *'    # 12:47（台北）
+    - cron: '17 9 1 * *'    # 17:17（台北）
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
+
+concurrency:
+  group: monthly
+  cancel-in-progress: false
 
 jobs:
   report:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: 避免重複
+        id: dup
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          FROM=$(TZ=Asia/Taipei date -d "$(TZ=Asia/Taipei date +%Y-%m-01) 00:00" -u +%FT%TZ)
+          N=$(gh api "repos/$REPO/actions/workflows/monthly.yml/runs?per_page=20&created=>=$FROM" --jq "[.workflow_runs[] | select(.id != $RUN_ID) | select(.conclusion == \"success\")] | length")
+          [ "$N" -gt 0 ] && { echo "本月已送過"; echo "skip=1" >> "$GITHUB_OUTPUT"; }
+          true
+      - uses: actions/checkout@v5
         with:
           repository: ${{ github.repository }}-src   # 程式碼在私人 repo
-          token: ${{ secrets.SRC_TOKEN }}
+          token: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
+          persist-credentials: false
+        if: steps.dup.outputs.skip != '1'
+      - uses: actions/setup-node@v4
+        if: steps.dup.outputs.skip != '1'
+        with:
+          node-version: '22'
+      - name: 安裝套件
+        if: steps.dup.outputs.skip != '1'
+        env:
+          ONNXRUNTIME_NODE_INSTALL: skip
+        run: npm ci --omit=dev --ignore-scripts --no-audit --no-fund
       - name: 取得最新資料（網站資料已加密，下載後在這裡解開）
+        if: steps.dup.outputs.skip != '1'
         env:
           SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
@@ -24,6 +57,7 @@ jobs:
         run: |
           node pipeline/fetch-site.js out/data snapshot --bars=^TWII,^GSPC,^SOX
       - name: 送出月報
+        if: steps.dup.outputs.skip != '1'
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}

@@ -38,14 +38,21 @@ jobs:
     steps:
       - id: c
         name: 決定要不要更新、用哪種模式
+        env:
+          EVENT: ${{ github.event_name }}
+          FULL_IN: ${{ github.event.inputs.full }}
+          SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          RAW: https://raw.githubusercontent.com/${{ github.repository }}-src/data
+          SRC_READ_TOKEN: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
         run: |
-          EVENT="${{ github.event_name }}"
-          FULL="${{ github.event.inputs.full }}"
-          SITE="https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
-          RAW="https://raw.githubusercontent.com/${{ github.repository }}-src/data"
+          case "$FULL_IN" in
+            ''|tw|us|all) ;;
+            *) echo "full 只能是 tw、us、all 或空白"; exit 1 ;;
+          esac
+          FULL="$FULL_IN"
           GEN=$(curl -fsS "$SITE/data/meta.json?t=$(date +%s)" | jq -r '.generatedAt // empty' 2>/dev/null || true)
           [ -n "$GEN" ] || GEN=$(curl -fsS "$SITE/data/snapshot.json?t=$(date +%s)" | jq -r '.generatedAt // empty' 2>/dev/null || true)
-          LAST=$(curl -fsS -H "Authorization: token ${{ secrets.SRC_TOKEN }}" "$RAW/last.json?t=$(date +%s)" 2>/dev/null || echo '{}')
+          LAST=$(curl -fsS -H "Authorization: token $SRC_READ_TOKEN" "$RAW/last.json?t=$(date +%s)" 2>/dev/null || echo '{}')
           TPE_DAY=$(TZ=Asia/Taipei date +%F)
           UTC_HM=$((10#$(date -u +%H) * 60 + 10#$(date -u +%M)))
           RUN=1
@@ -83,32 +90,46 @@ jobs:
       url: ${{ steps.deploy1.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy.outputs.page_url }}
     steps:
       - id: src
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: ${{ github.repository }}-src   # 程式碼在私人 repo
-          token: ${{ secrets.SRC_TOKEN }}
+          token: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22'
           cache: npm
 
-      - run: npm ci --omit=dev
+      # 含 devDependencies（terser）。--ignore-scripts 不跑套件安裝腳本；
+      # ONNXRUNTIME_NODE_INSTALL=skip 是安裝腳本有跑時才略過 CUDA，CPU 版已包在套件裡。
+      - name: 安裝套件
         env:
-          ONNXRUNTIME_NODE_INSTALL: skip   # 不下載 GPU（CUDA）元件，CPU 版已內建
+          ONNXRUNTIME_NODE_INSTALL: skip
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: 取出狀態（data 分支：預測紀錄、昨日訊號、快取）
+        env:
+          SRC_READ_TOKEN: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
+          SRC_REPO: ${{ github.repository }}-src
         run: |
-          if git fetch --depth=1 origin data 2>/dev/null; then
-            git worktree add state origin/data
+          # 權杖只放在這次 fetch 的網址，不寫進 .git/config
+          if [ -n "$SRC_READ_TOKEN" ] && git fetch --depth=1 "https://x-access-token:${SRC_READ_TOKEN}@github.com/${SRC_REPO}.git" data:refs/remotes/origin/data 2>/dev/null; then
+            git worktree add state refs/remotes/origin/data
           else
             mkdir -p state
           fi
 
       - name: 判斷更新模式
         id: mode
+        env:
+          FULL_IN: ${{ needs.check.outputs.full }}
         run: |
-          FULL="${{ needs.check.outputs.full }}"
+          case "$FULL_IN" in
+            ''|tw|us|all) ;;
+            *) echo "不接受的更新模式"; exit 1 ;;
+          esac
+          FULL="$FULL_IN"
           # 第一次（尚無狀態）一律完整更新
           [ -f state/heavy.json ] || FULL=all
           echo "full=$FULL" >> "$GITHUB_OUTPUT"
@@ -125,18 +146,25 @@ jobs:
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
           LOCAL_GIST_ID: ${{ secrets.LOCAL_GIST_ID }}
           GITHUB_TOKEN: ${{ github.token }}   # 讀 Gist 用（不帶權杖每小時只有 60 次，共用 IP 很容易 403）
+          FULL: ${{ steps.mode.outputs.full }}
         run: |
-          ARGS="--out=out/data --state=state"
-          [ -n "${{ steps.mode.outputs.full }}" ] && ARGS="$ARGS --full=${{ steps.mode.outputs.full }} --archive-daily=state/archive"
+          case "$FULL" in
+            ''|tw|us|all) ;;
+            *) echo "不接受的更新模式"; exit 1 ;;
+          esac
           # 詳細紀錄寫進 build.log（會加密），公開的執行紀錄只看得到成功或失敗
-          PRIVATE_LOG=1 PRIVATE_LOG_FILE=build.log node pipeline/build.js $ARGS
+          if [ -n "$FULL" ]; then
+            PRIVATE_LOG=1 PRIVATE_LOG_FILE=build.log node pipeline/build.js --out=out/data --state=state --full="$FULL" --archive-daily=state/archive
+          else
+            PRIVATE_LOG=1 PRIVATE_LOG_FILE=build.log node pipeline/build.js --out=out/data --state=state
+          fi
           grep -q DIGEST_CHANGED build.log && echo "digest=1" >> "$GITHUB_OUTPUT" || true
 
       - name: 組合網站
         run: |
           cp -r site/. out/
-          # 網頁程式壓縮（變數名稱打亂、去掉註解），增加閱讀難度
-          npx --yes terser@5.36.0 out/app.js -c -m --comments false -o out/app.min.js && mv out/app.min.js out/app.js || echo "壓縮失敗，用原始檔"
+          # 網頁程式壓縮（變數名稱打亂、去掉註解），增加閱讀難度。terser 鎖在 devDependencies。
+          ./node_modules/.bin/terser out/app.js -c -m --comments false -o out/app.min.js && mv out/app.min.js out/app.js || echo "壓縮失敗，用原始檔"
           node -e "require('fs').writeFileSync('out/version.json', JSON.stringify({ version: require('./package.json').version }))"
           # 加上版本號，避免手機瀏覽器繼續用舊的程式
           V=$(git rev-parse --short HEAD)
@@ -160,17 +188,27 @@ jobs:
 
       - name: 儲存狀態（完整更新、通知紀錄或全球快報有變）
         if: steps.mode.outputs.full != '' || steps.notify.outputs.changed == '1' || steps.build.outputs.digest == '1'
+        env:
+          SRC_WRITE_TOKEN: ${{ secrets.SRC_WRITE_TOKEN || secrets.SRC_TOKEN }}
+          SRC_REPO: ${{ github.repository }}-src
+          FULL: ${{ steps.mode.outputs.full }}
         run: |
+          case "$FULL" in
+            ''|tw|us|all) ;;
+            *) echo "不接受的更新模式"; exit 1 ;;
+          esac
           cd state
           if [ ! -d .git ] && [ ! -f .git ]; then
-            git init -q -b data && git remote add origin "https://x-access-token:${{ secrets.SRC_TOKEN }}@github.com/${{ github.repository }}-src.git"
+            git init -q -b data
+            git remote add origin "https://github.com/${SRC_REPO}.git"
           fi
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git diff --cached --quiet && { echo "狀態沒有變化"; exit 0; }
-          git commit -q -m "state: $(date -u +%Y-%m-%dT%H:%MZ) ${{ steps.mode.outputs.full }}"
-          git push -q origin HEAD:data
+          git commit -q -m "state: $(date -u +%Y-%m-%dT%H:%MZ) $FULL"
+          # 權杖只出現在這次 push，不寫進 .git/config
+          git push -q "https://x-access-token:${SRC_WRITE_TOKEN}@github.com/${SRC_REPO}.git" HEAD:data
 
       - name: 加密網站資料（只有輸入密碼才看得到）
         env:
@@ -179,6 +217,8 @@ jobs:
         run: |
           jq '{generatedAt}' out/data/snapshot.json > out/data/meta.json
           node pipeline/encrypt-site.js out/data build.log
+          # 上傳前再驗一次：任一資料檔不是 enc v1 就失敗，避免明文被發布
+          node pipeline/encrypt-site.js --verify out/data
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
@@ -203,7 +243,7 @@ jobs:
       - name: 詳細紀錄存到私人 repo
         if: always()
         env:
-          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+          SRC_WRITE_TOKEN: ${{ secrets.SRC_WRITE_TOKEN || secrets.SRC_TOKEN }}
           SRC_REPO: ${{ github.repository }}-src
         run: bash deploy/push-log.sh update build.log
 
@@ -211,12 +251,14 @@ jobs:
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
           SRC_FAIL: ${{ steps.src.outcome == 'failure' }}
         run: |
           [ -n "$NTFY_TOPIC" ] || exit 0
-          PREV=$(gh api "repos/${{ github.repository }}/actions/workflows/update.yml/runs?status=completed&per_page=2" --jq '[.workflow_runs[] | select(.id != ${{ github.run_id }})][0].conclusion' 2>/dev/null || echo "")
+          PREV=$(gh api "repos/$REPO/actions/workflows/update.yml/runs?status=completed&per_page=2" --jq "[.workflow_runs[] | select(.id != $RUN_ID)][0].conclusion" 2>/dev/null || echo "")
           [ "$PREV" = "failure" ] && { echo "上一次也失敗，已經通知過"; exit 0; }
-          if [ "$SRC_FAIL" = "true" ]; then MSG="排程取不到程式碼：SRC_TOKEN 權杖可能過期或失效。到 GitHub → Developer settings → Fine-grained tokens 按 Regenerate，再更新公開 repo 的 SRC_TOKEN。"; else MSG="網站資料更新失敗，網站停在上一次的資料。"; fi
+          if [ "$SRC_FAIL" = "true" ]; then MSG="排程取不到程式碼：SRC_READ_TOKEN（或仍在用的 SRC_TOKEN）可能過期或失效。到 GitHub → Developer settings → Fine-grained tokens 按 Regenerate，再更新公開 repo 的對應 Secret。"; else MSG="網站資料更新失敗，網站停在上一次的資料。"; fi
           curl -fsS -H "Title: 訊號終端：網站更新失敗" -H "Priority: 4" -d "$MSG" "${NTFY_SERVER:-https://ntfy.sh}/$NTFY_TOPIC" >/dev/null && echo "已推播"

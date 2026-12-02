@@ -1,11 +1,31 @@
-name: 排程器（補足 GitHub 排程）
+name: 排程器（交易時段）
 
-# GitHub 內建排程在尖峰時常延遲或略過（實測一天只觸發 4～5 次）。
-# 這個工作在背景常駐（最長約 5 小時 50 分），依台北時間主動觸發「更新資料並發布網站」，
-# 結束前再啟動下一輪，形成不中斷的排程；任何一個內建排程或手動執行都能把它重新接上。
+# GitHub 內建排程在尖峰時常延遲或略過。這個工作只在台股／美股交易時段，
+# 以及週報、月報窗口啟動；時段內每 2 分鐘檢查一次。時段結束就停止，
+# 不再整夜或週末無條件自我重啟（Plan B，不新增 NAS 權杖）。
+# 單輪最長約 5 小時 40 分。只有時段還沒結束（例如美股跨夜）才接續下一輪。
 on:
   schedule:
-    - cron: '41 */2 * * *'
+    # 時間是 UTC。台北 = UTC+8，沒有日光節約。
+    # 台股盤前到收盤：週一至週五 07:35（台北）= 星期日～四 23:35 UTC
+    - cron: '35 23 * * 0-4'
+    # 備援：08:20（台北）。07:35 那次被略過時仍趕得上盤前
+    - cron: '20 0 * * 1-5'
+    # 台股收盤後完整更新：16:40（台北）
+    - cron: '40 8 * * 1-5'
+    # 備援：17:20（台北）
+    - cron: '20 9 * * 1-5'
+    # 美股盤前：20:15（台北）。夏令開盤 21:30、冬令 22:30，兩種都從這裡等到開盤
+    - cron: '15 12 * * 1-5'
+    # 台股晚間補齊，也是美股那次被略過時的備援：21:50（台北）
+    - cron: '50 13 * * 1-5'
+    # 美股跨夜若中途斷掉：隔天 03:10（台北）= 前一日 19:10 UTC（週一至週五 → 週二至週六清晨）
+    - cron: '10 19 * * 1-5'
+    # 週報：週日 19:30（台北）
+    - cron: '30 11 * * 0'
+    # 月報窗口：每月 1 日 08:35（台北）。08:30–10:00 由這裡觸發 monthly.yml；
+    # monthly.yml 自己的 cron 刻意避開 UTC 00:xx，只做離峰備援。
+    - cron: '35 0 1 * *'
   workflow_dispatch:
 
 permissions:
@@ -20,69 +40,115 @@ jobs:
   tick:
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    outputs:
+      follow: ${{ steps.loop.outputs.follow }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: ${{ github.repository }}-src   # 程式碼在私人 repo
-          token: ${{ secrets.SRC_TOKEN }}
-      - name: 依時間觸發更新
+          token: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 交易時段內觸發更新
+        id: loop
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+          SRC_READ_TOKEN: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
           SITE: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: |
           START=$(date +%s); LAST_KICK=0
           kick() {   # $1 = full 參數（空白＝盤中快速更新）
             if [ -n "$1" ]; then BODY="{\"ref\":\"main\",\"inputs\":{\"full\":\"$1\"}}"; else BODY='{"ref":"main"}'; fi
-            gh api -X POST "repos/$REPO/actions/workflows/update.yml/dispatches" --input - <<< "$BODY" && echo "$(TZ=Asia/Taipei date +%H:%M) 觸發更新 ${1:-盤中}"
+            gh api -X POST "repos/$REPO/actions/workflows/update.yml/dispatches" --input - <<< "$BODY" && echo "$(TZ=Asia/Taipei date '+%H:%M') 觸發更新 ${1:-盤中}"
             LAST_KICK=$(date +%s)
           }
           ONCE=" "
           once() {   # $1 = workflow 檔名、$2 = 標記；同一個標記只觸發一次（各 workflow 自己也會略過重複）
             case "$ONCE" in *" $2 "*) return ;; esac
-            gh api -X POST "repos/$REPO/actions/workflows/$1/dispatches" -f ref=main && echo "$(TZ=Asia/Taipei date +%H:%M) 觸發 $1"
+            gh api -X POST "repos/$REPO/actions/workflows/$1/dispatches" -f ref=main && echo "$(TZ=Asia/Taipei date '+%H:%M') 觸發 $1"
             ONCE="$ONCE$2 "
           }
+          # 還在交易時段（或美股開盤前的等候）才繼續迴圈。休市、深夜、週末沒有窗口就回傳 1。
+          active() {
+            local dom
+            dom=$((10#$(TZ=Asia/Taipei date +%d)))
+            # 每月 1 日 08:30–10:00（台北）
+            if [ "$dom" -eq 1 ] && [ "$HM" -ge 510 ] && [ "$HM" -lt 600 ]; then return 0; fi
+            # 週日週報 19:20–20:45
+            if [ "$DOW" -eq 7 ] && [ "$HM" -ge 1160 ] && [ "$HM" -lt 1245 ]; then return 0; fi
+            if [ "$TW_OPEN" -eq 1 ]; then
+              # 盤前到收盤 07:30–13:45
+              if [ "$HM" -ge 450 ] && [ "$HM" -le 825 ]; then return 0; fi
+              # 收盤後完整更新 16:40–19:00
+              if [ "$HM" -ge 1000 ] && [ "$HM" -lt 1140 ]; then return 0; fi
+              # 晚間補齊 21:45–23:30（美股休市那天也要能補台股）
+              if [ "$HM" -ge 1305 ] && [ "$HM" -lt 1410 ]; then return 0; fi
+            fi
+            # 美股：20:15 起到隔天 07:50（含夏令／冬令的盤前、盤中、收盤後完整更新）
+            if [ "$US_OPEN" -eq 1 ] && { [ "$HM" -ge 1215 ] || [ "$HM" -lt 470 ]; }; then return 0; fi
+            return 1
+          }
           TWD=""; USD=""; TW_OPEN=0; US_OPEN=0
+          echo "排程器啟動 $(TZ=Asia/Taipei date '+%F %H:%M')"
           while [ $(( $(date +%s) - START )) -lt $((340 * 60)) ]; do
             DOW=$(TZ=Asia/Taipei date +%u); HM=$((10#$(TZ=Asia/Taipei date +%H) * 60 + 10#$(TZ=Asia/Taipei date +%M))); DAY=$(TZ=Asia/Taipei date +%F)
             ETDAY=$(TZ=America/New_York date +%F)
+            DOM=$((10#$(TZ=Asia/Taipei date +%d))); MON=$(TZ=Asia/Taipei date +%Y-%m)
             # 今天有沒有開盤（週末、國定假日、美股假日都算休市），每天查一次
-            [ "$TWD" != "$DAY" ] && { TWD=$DAY; [ "$(node pipeline/lib/holidays.js tw $DAY)" = open ] && TW_OPEN=1 || TW_OPEN=0; echo "$DAY 台股 $([ $TW_OPEN = 1 ] && echo 開盤 || echo 休市)"; }
-            [ "$USD" != "$ETDAY" ] && { USD=$ETDAY; [ "$(node pipeline/lib/holidays.js us $ETDAY)" = open ] && US_OPEN=1 || US_OPEN=0; echo "$ETDAY 美股 $([ $US_OPEN = 1 ] && echo 開盤 || echo 休市)"; }
+            [ "$TWD" != "$DAY" ] && { TWD=$DAY; [ "$(node pipeline/lib/holidays.js tw "$DAY")" = open ] && TW_OPEN=1 || TW_OPEN=0; echo "$DAY 台股 $([ "$TW_OPEN" = 1 ] && echo 開盤 || echo 休市)"; }
+            [ "$USD" != "$ETDAY" ] && { USD=$ETDAY; [ "$(node pipeline/lib/holidays.js us "$ETDAY")" = open ] && US_OPEN=1 || US_OPEN=0; echo "$ETDAY 美股 $([ "$US_OPEN" = 1 ] && echo 開盤 || echo 休市)"; }
             # 美股開盤時間（台北）：夏令 21:30、冬令 22:30；收盤＝開盤＋6.5 小時
             [ "$(TZ=America/New_York date +%z)" = "-0400" ] && OPEN=1290 || OPEN=1350
             CLOSE=$((OPEN + 390 - 1440))
             GEN=$(curl -fsS "$SITE/data/meta.json?t=$(date +%s)" | jq -r '.generatedAt // empty' 2>/dev/null || true)
             [ -n "$GEN" ] || GEN=$(curl -fsS "$SITE/data/snapshot.json?t=$(date +%s)" | jq -r '.generatedAt // empty' 2>/dev/null || true)
             AGE=999; [ -n "$GEN" ] && AGE=$(( ( $(date +%s) - $(date -d "$GEN" +%s) ) / 60 ))
-            LAST=$(curl -fsS -H "Authorization: token $SRC_TOKEN" "https://raw.githubusercontent.com/$REPO-src/data/last.json?t=$(date +%s)" 2>/dev/null || echo '{}')
+            LAST=$(curl -fsS -H "Authorization: token $SRC_READ_TOKEN" "https://raw.githubusercontent.com/$REPO-src/data/last.json?t=$(date +%s)" 2>/dev/null || echo '{}')
             SINCE=$(( ( $(date +%s) - LAST_KICK ) / 60 ))
-            # 盤前資訊：台股 08:10、美股開盤前 40 分鐘；週報：週日 20:00
-            [ $TW_OPEN = 1 ] && [ $HM -ge 490 ] && [ $HM -lt 530 ] && once premarket.yml "pre-tw-$DAY"
-            [ $US_OPEN = 1 ] && [ $HM -ge $((OPEN - 40)) ] && [ $HM -lt $OPEN ] && once premarket.yml "pre-us-$DAY"
-            [ $DOW = 7 ] && [ $HM -ge 1200 ] && [ $HM -lt 1240 ] && once weekly.yml "weekly-$DAY"
+            # 盤前資訊：台股 08:10、美股開盤前 40 分鐘；週報：週日 20:00；月報：每月 1 日 08:30–10:00
+            [ "$TW_OPEN" = 1 ] && [ "$HM" -ge 490 ] && [ "$HM" -lt 530 ] && once premarket.yml "pre-tw-$DAY"
+            [ "$US_OPEN" = 1 ] && [ "$HM" -ge $((OPEN - 40)) ] && [ "$HM" -lt "$OPEN" ] && once premarket.yml "pre-us-$DAY"
+            [ "$DOW" = 7 ] && [ "$HM" -ge 1200 ] && [ "$HM" -lt 1240 ] && once weekly.yml "weekly-$DAY"
+            [ "$DOM" -eq 1 ] && [ "$HM" -ge 510 ] && [ "$HM" -lt 600 ] && once monthly.yml "monthly-$MON"
             # 收盤後完整更新：台股 16:45 起、美股 05:20 起，當天還沒做過才觸發
-            if [ $TW_OPEN = 1 ] && [ $HM -ge 1005 ] && [ $HM -lt 1140 ] && [ "$(echo "$LAST" | jq -r '.fullAt.tw // ""')" != "$DAY" ] && [ $SINCE -ge 40 ]; then kick tw
-            elif [ $US_OPEN = 1 ] && [ $HM -ge 320 ] && [ $HM -lt 470 ] && [ "$(echo "$LAST" | jq -r '.fullAt.us // ""')" != "$DAY" ] && [ $SINCE -ge 40 ]; then kick us
+            if [ "$TW_OPEN" = 1 ] && [ "$HM" -ge 1005 ] && [ "$HM" -lt 1140 ] && [ "$(echo "$LAST" | jq -r '.fullAt.tw // ""')" != "$DAY" ] && [ "$SINCE" -ge 40 ]; then kick tw
+            elif [ "$US_OPEN" = 1 ] && [ "$HM" -ge 320 ] && [ "$HM" -lt 470 ] && [ "$(echo "$LAST" | jq -r '.fullAt.us // ""')" != "$DAY" ] && [ "$SINCE" -ge 40 ]; then kick us
             # 晚間補齊台股：融資約 21:30 才公布、法人與本益比晚上才定案；交易日 21:50 後，或週末發現上個交易日還沒補齊，再跑一次台股完整更新
-            elif { { [ $TW_OPEN = 1 ] && [ $HM -ge 1310 ]; } || [ $DOW -ge 6 ]; } && [ -n "$(echo "$LAST" | jq -r '.tradeDate.tw // ""')" ] && [ "$(echo "$LAST" | jq -r '.fullAt.twLate // ""')" != "$(echo "$LAST" | jq -r '.tradeDate.tw // ""')" ] && [ $SINCE -ge 40 ]; then kick tw
+            elif { { [ "$TW_OPEN" = 1 ] && [ "$HM" -ge 1310 ]; } || [ "$DOW" -ge 6 ]; } && [ -n "$(echo "$LAST" | jq -r '.tradeDate.tw // ""')" ] && [ "$(echo "$LAST" | jq -r '.fullAt.twLate // ""')" != "$(echo "$LAST" | jq -r '.tradeDate.tw // ""')" ] && [ "$SINCE" -ge 40 ]; then kick tw
             # 開盤後 90 分鐘：資料超過 10 分鐘就更新（盤前到開盤初段最需要即時）
-            elif { [ $TW_OPEN = 1 ] && [ $HM -ge 540 ] && [ $HM -le 630 ]; } || { [ $US_OPEN = 1 ] && [ $HM -ge $OPEN ] && [ $HM -le $((OPEN + 90)) ]; }; then
-              [ $AGE -ge 10 ] && [ $SINCE -ge 8 ] && kick ""
+            elif { [ "$TW_OPEN" = 1 ] && [ "$HM" -ge 540 ] && [ "$HM" -le 630 ]; } || { [ "$US_OPEN" = 1 ] && [ "$HM" -ge "$OPEN" ] && [ "$HM" -le $((OPEN + 90)) ]; }; then
+              [ "$AGE" -ge 10 ] && [ "$SINCE" -ge 8 ] && kick ""
             # 其餘盤中：台股 09:05–13:40、美股開盤到收盤後 20 分鐘；資料超過 25 分鐘才更新
-            elif { [ $TW_OPEN = 1 ] && [ $HM -ge 545 ] && [ $HM -le 820 ]; } || { [ $US_OPEN = 1 ] && { [ $HM -ge $OPEN ] || [ $HM -le $((CLOSE + 20)) ]; }; }; then
-              [ $AGE -ge 25 ] && [ $SINCE -ge 20 ] && kick ""
+            elif { [ "$TW_OPEN" = 1 ] && [ "$HM" -ge 545 ] && [ "$HM" -le 820 ]; } || { [ "$US_OPEN" = 1 ] && { [ "$HM" -ge "$OPEN" ] || [ "$HM" -le $((CLOSE + 20)) ]; }; }; then
+              [ "$AGE" -ge 25 ] && [ "$SINCE" -ge 20 ] && kick ""
             # 非開盤時間不更新；只在盤前資訊與週報之前各補一次（讓新聞與判斷是新的）
-            elif [ $TW_OPEN = 1 ] && [ $HM -ge 460 ] && [ $HM -lt 485 ] && [ $AGE -ge 60 ] && [ $SINCE -ge 30 ]; then kick ""
-            elif [ $US_OPEN = 1 ] && [ $HM -ge $((OPEN - 70)) ] && [ $HM -lt $((OPEN - 45)) ] && [ $AGE -ge 60 ] && [ $SINCE -ge 30 ]; then kick ""
-            elif [ $DOW = 7 ] && [ $HM -ge 1160 ] && [ $HM -lt 1190 ] && [ $AGE -ge 60 ] && [ $SINCE -ge 30 ]; then kick ""
+            elif [ "$TW_OPEN" = 1 ] && [ "$HM" -ge 460 ] && [ "$HM" -lt 485 ] && [ "$AGE" -ge 60 ] && [ "$SINCE" -ge 30 ]; then kick ""
+            elif [ "$US_OPEN" = 1 ] && [ "$HM" -ge $((OPEN - 70)) ] && [ "$HM" -lt $((OPEN - 45)) ] && [ "$AGE" -ge 60 ] && [ "$SINCE" -ge 30 ]; then kick ""
+            elif [ "$DOW" = 7 ] && [ "$HM" -ge 1160 ] && [ "$HM" -lt 1190 ] && [ "$AGE" -ge 60 ] && [ "$SINCE" -ge 30 ]; then kick ""
             fi
-            sleep 120
+            if active; then
+              sleep 120
+              continue
+            fi
+            echo "$(TZ=Asia/Taipei date '+%F %H:%M') 交易時段已結束，停止排程器"
+            echo "follow=0" >> "$GITHUB_OUTPUT"
+            exit 0
           done
-      - name: 接續下一輪
-        if: always()
+          if active; then
+            echo "follow=1" >> "$GITHUB_OUTPUT"
+            echo "$(TZ=Asia/Taipei date '+%F %H:%M') 交易時段尚未結束，接續下一輪"
+          else
+            echo "follow=0" >> "$GITHUB_OUTPUT"
+            echo "$(TZ=Asia/Taipei date '+%F %H:%M') 交易時段已結束，停止排程器"
+          fi
+      - name: 交易時段尚未結束才接續
+        if: steps.loop.outputs.follow == '1'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/scheduler.yml/dispatches" -f ref=main && echo "已排下一輪"
+          REPO: ${{ github.repository }}
+        run: |
+          gh api -X POST "repos/$REPO/actions/workflows/scheduler.yml/dispatches" -f ref=main
+          echo "已接續下一輪"

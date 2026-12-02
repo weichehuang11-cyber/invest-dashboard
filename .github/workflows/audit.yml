@@ -20,13 +20,29 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: ${{ github.repository }}-src   # 程式碼在私人 repo
-          token: ${{ secrets.SRC_TOKEN }}
+          token: ${{ secrets.SRC_READ_TOKEN || secrets.SRC_TOKEN }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22'
+      - name: 檢查輸入
+        env:
+          RUNS: ${{ inputs.runs }}
+          DUMP: ${{ inputs.dump }}
+        run: |
+          [ -n "$RUNS" ] || { echo "需要至少一個執行編號"; exit 1; }
+          for r in $RUNS; do
+            case "$r" in
+              live) ;;
+              *) printf '%s' "$r" | grep -Eq '^[0-9]{1,12}$' || { echo "執行編號只允許數字或 live"; exit 1; } ;;
+            esac
+          done
+          if [ -n "$DUMP" ]; then
+            printf '%s' "$DUMP" | grep -Eq '^[A-Za-z0-9_.,-]{1,300}$' || { echo "欄位只允許英數、底線、點、逗號、連字號"; exit 1; }
+          fi
       - name: 下載各版網站資料
         env:
           GH_TOKEN: ${{ github.token }}
@@ -45,6 +61,7 @@ jobs:
           DUMP: ${{ inputs.dump }}
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
           SITE_PASSPHRASE: ${{ secrets.SITE_PASSPHRASE }}
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: |
           npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
           node pipeline/test/audit.js $(for r in $RUNS; do echo "audit/$r"; done) > audit.log 2>&1 || true
@@ -52,6 +69,6 @@ jobs:
       - name: 詳細紀錄存到私人 repo
         if: always()
         env:
-          SRC_TOKEN: ${{ secrets.SRC_TOKEN }}
+          SRC_WRITE_TOKEN: ${{ secrets.SRC_WRITE_TOKEN || secrets.SRC_TOKEN }}
           SRC_REPO: ${{ github.repository }}-src
         run: bash deploy/push-log.sh audit audit.log
