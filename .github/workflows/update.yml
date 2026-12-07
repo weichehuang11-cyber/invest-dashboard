@@ -176,6 +176,7 @@ jobs:
         env:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           BACKUP_GIST_ID: ${{ secrets.BACKUP_GIST_ID }}
@@ -255,10 +256,12 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           SRC_FAIL: ${{ steps.src.outcome == 'failure' }}
         run: |
           [ -n "$NTFY_TOPIC" ] || exit 0
+          if [ -z "$NTFY_TOKEN" ]; then echo "NTFY_TOKEN 未設定，已略過 ntfy 推播（拒絕未驗證送出）"; exit 0; fi
           PREV=$(gh api "repos/$REPO/actions/workflows/update.yml/runs?status=completed&per_page=2" --jq "[.workflow_runs[] | select(.id != $RUN_ID)][0].conclusion" 2>/dev/null || echo "")
           [ "$PREV" = "failure" ] && { echo "上一次也失敗，已經通知過"; exit 0; }
           if [ "$SRC_FAIL" = "true" ]; then MSG="排程取不到程式碼：SRC_READ_TOKEN（或仍在用的 SRC_TOKEN）可能過期或失效。到 GitHub → Developer settings → Fine-grained tokens 按 Regenerate，再更新公開 repo 的對應 Secret。"; else MSG="網站資料更新失敗，網站停在上一次的資料。"; fi
-          curl -fsS -H "Title: 訊號終端：網站更新失敗" -H "Priority: 4" -d "$MSG" "${NTFY_SERVER:-https://ntfy.sh}/$NTFY_TOPIC" >/dev/null && echo "已推播"
+          curl -fsS -H "Authorization: Bearer $NTFY_TOKEN" -H "Title: 訊號終端：網站更新失敗" -H "Priority: 4" -d "$MSG" "${NTFY_SERVER:-https://ntfy.sh}/$NTFY_TOPIC" >/dev/null && echo "已推播"
